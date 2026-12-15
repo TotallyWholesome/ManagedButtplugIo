@@ -29,6 +29,8 @@ namespace ButtplugManaged
         private int _counter;
         private readonly WebSocket _webSocket;
         private uint _pingTimeout;
+        private readonly CancellationTokenSource _cts = new CancellationTokenSource();
+        private int _disconnected;
 
         /// <summary>
         /// Gets the next available message ID. In most cases, setting the message ID is done automatically.
@@ -39,57 +41,123 @@ namespace ButtplugManaged
 
         public ButtplugMessageManager(ButtplugWebsocketConnectorOptions connectorOptions, ButtplugClient client)
         {
-            _webSocket = new WebSocket(connectorOptions.NetworkAddress.AbsoluteUri);
+            _webSocket = new WebSocket(connectorOptions.NetworkAddress.AbsoluteUri)
+            {
+                WaitTime = TimeSpan.FromSeconds(5)
+            };
+            // Prevent WebSocketSharp from printing noisy unhandled errors to stdout
+            _webSocket.Log.Output = (_, __) => { };
             _client = client;
             _webSocket.OnMessage += RecieveMessage;
-            _webSocket.OnClose += (sender, args) =>_client.OnServerDisconnect(sender, args);
-            _webSocket.OnError += (sender, args) =>_client.OnServerDisconnect(sender, args);
+            _webSocket.OnClose += HandleSocketClosed;
+            _webSocket.OnError += HandleSocketError;
         }
 
-        public async Task Connect()
+        private void HandleSocketClosed(object sender, CloseEventArgs args)
+        {
+            TriggerDisconnect(args);
+        }
+
+        private void HandleSocketError(object sender, ErrorEventArgs args)
+        {
+            if (_webSocket.ReadyState != WebSocketState.Open)
+                TriggerDisconnect(args);
+        }
+
+        private void TriggerDisconnect(EventArgs args)
+        {
+            if (Interlocked.Exchange(ref _disconnected, 1) != 0)
+                return;
+
+            try { _cts.Cancel(); } catch { }
+            FailAllWaitingMessages("Disconnected from Intiface server.");
+            _client.OnServerDisconnect(this, args);
+        }
+
+        private void FailAllWaitingMessages(string reason)
+        {
+            foreach (var kvp in _waitingMsgs)
+            {
+                if (_waitingMsgs.TryRemove(kvp.Key, out var task))
+                    task.TrySetException(new ButtplugConnectorException(reason));
+            }
+        }
+
+        public async Task Connect(int timeoutMs = 5000)
         {
             _webSocket.Connect();
-            var result = await SendClientMessage(new RequestServerInfo() { ClientName = _client.Name, MessageVersion = 2 });
+            if (_webSocket.ReadyState != WebSocketState.Open)
+            {
+                Shutdown();
+                throw new ButtplugConnectorException("Failed to open WebSocket connection to Intiface server.");
+            }
+
+            var result = await SendClientMessageWithTimeout(
+                new RequestServerInfo() { ClientName = _client.Name, MessageVersion = 2 },
+                timeoutMs);
 
             if (result is ServerInfo serverInfo)
             {
-                Console.WriteLine(serverInfo.MaxPingTime);
                 _pingTimeout = serverInfo.MaxPingTime;
-                new Thread(Pings).Start();
+                var pingThread = new Thread(Pings) { IsBackground = true, Name = "ButtplugPingThread" };
+                pingThread.Start();
 
+                var result2 = await SendClientMessageWithTimeout(new RequestDeviceList() { }, timeoutMs);
 
-                var result2 = await SendClientMessage(new RequestDeviceList() { });
-
-                if (result2 is DeviceList list)
+                if (result2 is DeviceList list && list.Devices != null)
                 {
                     foreach (var device in list.Devices)
                     {
                         AddDevice(device);
                     }
                 }
-
             }
+            else
+            {
+                Shutdown();
+                throw new ButtplugHandshakeException("Unexpected response during Intiface ServerInfo handshake.");
+            }
+        }
 
+        private async Task<MessageBase> SendClientMessageWithTimeout(MessageBase aMsg, int timeoutMs)
+        {
+            var sendTask = SendClientMessage(aMsg);
+            var completed = await Task.WhenAny(sendTask, Task.Delay(timeoutMs, _cts.Token));
+            if (completed != sendTask)
+            {
+                _waitingMsgs.TryRemove(aMsg.Id, out _);
+                throw new ButtplugConnectorException("Timed out waiting for Intiface server response.");
+            }
+            return await sendTask;
         }
 
         private void Pings()
         {
             bool wspings = _pingTimeout == 0;
-            if (wspings) _pingTimeout = 1000 * 10 * 2;
-            while (_webSocket.ReadyState == WebSocketState.Open)
+            uint intervalMs = wspings ? 10000u : Math.Max(1000u, _pingTimeout / 2);
+
+            while (!_cts.IsCancellationRequested && _webSocket.ReadyState == WebSocketState.Open)
             {
-                if (wspings)
-                    _webSocket.Ping();
-                else
-                    SendClientMessage(new Ping());
-                Thread.Sleep((int)_pingTimeout / 2);
+                try
+                {
+                    if (wspings)
+                        _webSocket.Ping();
+                    else
+                        _ = SendClientMessage(new Ping());
+                }
+                catch
+                {
+                    break;
+                }
+
+                if (_cts.Token.WaitHandle.WaitOne((int)intervalMs))
+                    break;
             }
         }
 
         public void Disconnect()
         {
-
-            _webSocket.Close();
+            Shutdown();
         }
 
 
@@ -111,28 +179,48 @@ namespace ButtplugManaged
 
         public void Shutdown()
         {
-            // If we've somehow destructed while holding tasks, throw exceptions at all of them.
-            foreach (var task in _waitingMsgs.Values)
-            {
-                task.TrySetException(new ButtplugConnectorException("Sorter has been destroyed with live tasks still in queue, most likely due to a disconnection."));
-            }
+            Interlocked.Exchange(ref _disconnected, 1);
+            try { _cts.Cancel(); } catch { }
 
-            _webSocket.Close();
+            _webSocket.OnMessage -= RecieveMessage;
+            _webSocket.OnClose -= HandleSocketClosed;
+            _webSocket.OnError -= HandleSocketError;
+
+            FailAllWaitingMessages("Sorter has been destroyed with live tasks still in queue, most likely due to a disconnection.");
+
+            try
+            {
+                if (_webSocket.ReadyState == WebSocketState.Open || _webSocket.ReadyState == WebSocketState.Connecting)
+                    _webSocket.CloseAsync();
+            }
+            catch { }
         }
 
         public Task<MessageBase> SendClientMessage(MessageBase aMsg)
         {
+            if (_disconnected != 0 || _webSocket.ReadyState != WebSocketState.Open)
+                return Task.FromException<MessageBase>(new ButtplugConnectorException("WebSocket is not connected."));
+
             var id = NextMsgId;
             // The client always increments the IDs on outgoing messages
             aMsg.Id = id;
 
-            var promise = new TaskCompletionSource<MessageBase>();
+            var promise = new TaskCompletionSource<MessageBase>(TaskCreationOptions.RunContinuationsAsynchronously);
             _waitingMsgs.TryAdd(id, promise);
-            string jsonString = JsonConvert.SerializeObject(new List<Message>() { Message.From(aMsg) }, Formatting.Indented, new JsonSerializerSettings
+            string jsonString = JsonConvert.SerializeObject(new List<Message>() { Message.From(aMsg) }, Formatting.None, new JsonSerializerSettings
             {
                 NullValueHandling = NullValueHandling.Ignore
             });
-            _webSocket.Send(jsonString);
+
+            try
+            {
+                _webSocket.Send(jsonString);
+            }
+            catch (Exception ex)
+            {
+                _waitingMsgs.TryRemove(id, out _);
+                promise.TrySetException(new ButtplugConnectorException("Failed to send Buttplug message.", ex));
+            }
 
             return promise.Task;
         }
@@ -180,11 +268,11 @@ namespace ButtplugManaged
 
             if (aMsg is Error error2)
             {
-                queued.SetException(ButtplugException.FromError(error2));
+                queued.TrySetException(ButtplugException.FromError(error2));
             }
             else
             {
-                queued.SetResult(aMsg);
+                queued.TrySetResult(aMsg);
             }
         }
 

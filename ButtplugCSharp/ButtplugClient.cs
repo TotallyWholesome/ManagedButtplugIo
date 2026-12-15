@@ -107,40 +107,55 @@ namespace ButtplugManaged
 
         public async Task ConnectAsync(ButtplugWebsocketConnectorOptions aConnector)
         {
+            _messageManager?.Shutdown();
             _messageManager = new ButtplugMessageManager(aConnector, this);
-            await _messageManager.Connect();
-
-            Connected = true;
-
+            try
+            {
+                await _messageManager.Connect();
+                Connected = true;
+            }
+            catch
+            {
+                Connected = false;
+                _messageManager?.Shutdown();
+                _messageManager = null;
+                throw;
+            }
         }
 
-        public async Task DisconnectAsync()
+        public Task DisconnectAsync()
         {
-            _messageManager.Disconnect();
-
-
-            _devices.Clear();
             Connected = false;
+            IsScanning = false;
+            var mgr = _messageManager;
+            _messageManager = null;
+            mgr?.Shutdown();
+            _devices.Clear();
+            return Task.CompletedTask;
         }
 
         public async Task StartScanningAsync()
         {
+            if (!Connected || _messageManager == null) return;
             IsScanning = true;
             await _messageManager.SendClientMessage(new StartScanning());
         }
 
         public async Task StopScanningAsync()
         {
+            if (!Connected || _messageManager == null) return;
             IsScanning = false;
             await _messageManager.SendClientMessage(new StopScanning());
         }
 
         public async Task StopAllDevicesAsync()
         {
+            if (!Connected || _messageManager == null) return;
             await _messageManager.SendClientMessage(new StopAllDevices());
         }
         public async Task PingAsync()
         {
+            if (!Connected || _messageManager == null) return;
             await _messageManager.SendClientMessage(new Ping());
         }
     }
